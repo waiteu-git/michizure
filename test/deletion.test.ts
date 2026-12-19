@@ -93,6 +93,44 @@ describe('削除の抜け道', () => {
     expect(JSON.parse(dump)).toEqual({ _storage_kv: {} })
   })
 
+  // サーバーが閉じた接続（期限切れなど）は、相手の close が返るまで一覧に残り、そこへ送ると
+  // 例外になる。相手が close を返さなければ残り続ける＝以後の削除がそこで止まり、消し終えて
+  // いるのに失敗を返して、残りの接続へ「消えた」が届かなかった
+  it('閉じかけの接続が混じっていても、削除は最後まで済む', async () => {
+    const room = await createRoom()
+    const open = async (client: string) => {
+      const res = await SELF.fetch(
+        `https://example.com/api/rooms/${room.roomId}/ws?token=${room.token}&client=${client}`,
+        { headers: { Upgrade: 'websocket' } },
+      )
+      const ws = res.webSocket!
+      const received: { type: string; code?: string }[] = []
+      ws.addEventListener('message', (e: MessageEvent) => received.push(JSON.parse(e.data as string)))
+      ws.accept()
+      return { ws, received }
+    }
+    await open('a')
+    const b = await open('b')
+    await new Promise((r) => setTimeout(r, 100))
+
+    const stub = env.TRIP_ROOM.get(env.TRIP_ROOM.idFromName(room.roomId))
+    await runInDurableObject(stub, async (instance: TripRoom, state: DurableObjectState) => {
+      await instance.setLastAccessForTest(Date.now() - 400 * 24 * 60 * 60 * 1000)
+      for (const ws of state.getWebSockets()) {
+        const att = ws.deserializeAttachment() as { clientId?: string } | null
+        if (att?.clientId === 'a') ws.close(1008, 'token expired')
+      }
+      // ⚠ 同じ呼び出しの中で続けて消す。間を空けると、テストの相手は close を返してしまい、
+      // 「閉じかけ」の状態が終わる
+      expect(state.getWebSockets()).toHaveLength(2)
+      await instance.alarm()
+    })
+    await new Promise((r) => setTimeout(r, 100))
+
+    expect(b.received.some((m) => m.code === 'room_deleted')).toBe(true)
+    expect(await blobStatus(room.roomId, room.token)).toBe(404)
+  })
+
   // enter だけをバックオフしても、同じ authKey を試せる経路が他にあれば意味がない
   it('DELETE の連続失敗にもバックオフが効く', async () => {
     const room = await createRoom('けす')

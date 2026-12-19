@@ -13,9 +13,26 @@ import { parts, isDone, balances, settle } from './settle.ts'
  * 見返した時に「この英数字は何か」が分からず、しかも他の部屋の ID と混同しうる。
  */
 
+/**
+ * 🔴 **文字の欄が数式として読まれないようにする。**
+ *
+ * 表計算ソフトは、先頭が `=` `+` `-` `@`（と tab・CR）の欄を数式として読む
+ * （引用符で囲んであっても読む）。名前や内容は同じ部屋の誰でも書けるので、そのまま出すと
+ * 書き出した人の手元で他人の入れた数式が動く。頭に `'` を足して文字として読ませる。
+ *
+ * ⚠ **数（金額）には足さない**＝負の金額を壊さない。欄の名前でなく実行時の型で分ける。
+ * 金額の欄でも、相手の版は文字を入れられる（その時は文字として扱い、`'` を足す）。
+ * 端末が作る日付（`2026-10-01`）は数字で始まるので、足されない。
+ */
+function neutralizeFormula(v: string | number): string {
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+  const s = String(v)
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+}
+
 /** RFC 4180 に沿ってエスケープする（カンマ・改行・ダブルクォートを含む値だけ引用符で囲む） */
 function csvField(v: string | number): string {
-  const s = String(v)
+  const s = neutralizeFormula(v)
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 

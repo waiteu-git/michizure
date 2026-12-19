@@ -23,8 +23,57 @@ export function ciphertextBytes(ciphertext: string): number {
  */
 export const MAX_REQUEST_BYTES = 512 * 1024
 
+/**
+ * 文字列の UTF-8 でのバイト数。**本文の足切りは文字数（`length`）でなくこれで比べる。**
+ *
+ * ⚠ `length` は UTF-16 の単位の数。3バイトの字で埋めた本文は、文字数が上限の内でも
+ * バイト数は約3倍になる＝文字数で比べると、上限の約3倍までが通って保存される。
+ * 公式のクライアントの本文は base64 と数字だけ（1文字＝1バイト）なので、通る物は変わらない。
+ */
+export function utf8Bytes(s: string): number {
+  return new TextEncoder().encode(s).length
+}
+
+/** 本文が上限（バイト数）を超えているか。文字数だけで超えていれば、数え直さずに断る */
+export function exceedsBytes(s: string, maxBytes: number): boolean {
+  return s.length > maxBytes || utf8Bytes(s) > maxBytes
+}
+
+/**
+ * 入室と削除の本文の上限。入っているのは authKey だけで、公式の本文は 60 バイトに満たない。
+ * ⚠ どちらも認証の前に読む本文＝上限が無いと、誰でも好きな大きさを読ませられる
+ */
+export const MAX_AUTH_REQUEST_BYTES = 4 * 1024
+
 /** 96bit の IV は base64 で16文字。将来の方式変更を見込んでも64文字あれば足りる */
 export const MAX_IV_CHARS = 64
+
+/**
+ * salt は 16 バイト（base64 で 24 文字）、authKey は 32 バイト（同 44 文字）。
+ * 方式を変えても 64 文字あれば足りる
+ */
+export const MAX_SALT_CHARS = 64
+export const MAX_AUTH_KEY_CHARS = 64
+
+/** base64 の字だけ（詰め物の `=` は末尾に2つまで）。⚠ 長さが4の倍数かまでは見ない */
+const BASE64_CHARS = /^[A-Za-z0-9+/]+={0,2}$/
+
+/**
+ * salt と authKey の「形」を見る。**文字列・base64 の字だけ・長さの上限の内**でなければ断る。
+ *
+ * 🔴 salt は保存され、認証なしの /salt がそのまま返す。形を見ないと、改変したクライアントは
+ * 暗号文でも乱数でもない物（長い文章・入れ子の JSON）を salt として置けて、誰でも読める。
+ * authKey はハッシュにして捨てるが、型と長さは同じ関数で揃える（作成・入室・削除の3経路）。
+ */
+export function base64FieldInvalid(v: unknown, maxChars: number): boolean {
+  return typeof v !== 'string' || v.length === 0 || v.length > maxChars || !BASE64_CHARS.test(v)
+}
+
+/**
+ * `blobVersion` の上限。公式のクライアントが送るのは 1。
+ * 形式を変えるたびに 1 ずつ上げる番号なので、1000 あれば足りる
+ */
+export const MAX_BLOB_VERSION = 1000
 
 /**
  * 認証失敗のカウンタが減衰するまでの時間。
@@ -85,6 +134,9 @@ export function blobShapeInvalid(blob: unknown): boolean {
   const b = blob as Blob | undefined
   if (!b || typeof b.ciphertext !== 'string' || typeof b.iv !== 'string') return true
   if (b.iv.length > MAX_IV_CHARS) return true
+  // ⚠ blobVersion も見る。見ないと、暗号化していない物（長い文字列・入れ子の object）を
+  // この欄に入れて保存させられ、ほかの端末へも中継される（書き込みの3経路が全部ここを通る）
+  if (!Number.isInteger(b.blobVersion) || b.blobVersion < 1 || b.blobVersion > MAX_BLOB_VERSION) return true
   return false
 }
 

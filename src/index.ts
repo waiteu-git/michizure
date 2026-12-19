@@ -2,10 +2,15 @@ import { generateRoomId, issueToken, verifyToken } from './token.ts'
 import { toBase64 } from './keys.ts'
 import type { CreateLimiter } from './create-limiter.ts'
 import {
+  MAX_AUTH_KEY_CHARS,
+  MAX_AUTH_REQUEST_BYTES,
   MAX_CIPHERTEXT_BYTES,
   MAX_REQUEST_BYTES,
+  MAX_SALT_CHARS,
   TOKEN_TTL_MS,
+  base64FieldInvalid,
   blobShapeInvalid,
+  exceedsBytes,
   ciphertextBytes,
   iterationsInvalid,
   kdfVersionInvalid,
@@ -41,6 +46,50 @@ export function blobTooLarge(blob: Blob | undefined): boolean {
   return ciphertextBytes(blob.ciphertext) > MAX_CIPHERTEXT_BYTES
 }
 
+/**
+ * 本文を上限つきで読む。**上限を超えていれば null**（呼び出し側が 413 を返す）。
+ *
+ * - Content-Length が上限を超えていれば、**読む前に**断る（巨大な本文をメモリに載せない）。
+ * - ⚠ Content-Length が無い・数でないだけでは断らない（長さを付けない送り方の正規の
+ *   クライアントを落とさない）。その時は読んだ後に同じ上限で見る。
+ * - 比べるのは文字数でなく UTF-8 のバイト数（理由は types.ts の utf8Bytes）。
+ */
+async function readBody(request: Request, maxBytes: number): Promise<string | null> {
+  const declared = Number(request.headers.get('Content-Length') ?? '')
+  if (Number.isFinite(declared) && declared > maxBytes) return null
+  const raw = await request.text()
+  return exceedsBytes(raw, maxBytes) ? null : raw
+}
+
+/**
+ * 本文を JSON の object として読む。**object でなければ null**（呼び出し側が 400 を返す）。
+ * ⚠ `null`・配列・数値も JSON としては正しい。そのまま欄を読むと未処理の例外（500）になる
+ */
+function parseObject(raw: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(raw)
+    return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 入室と削除の本文から authKey を取り出す。どちらも**認証の前に**読む本文なので、
+ * 大きさ・JSON の形・authKey の形を同じ順で見る（片方だけ緩いと、そちらが抜け道になる）。
+ */
+async function readAuthKey(request: Request): Promise<{ authKey: string } | { error: Response }> {
+  const raw = await readBody(request, MAX_AUTH_REQUEST_BYTES)
+  if (raw === null) return { error: Response.json({ error: 'body_too_large' }, { status: 413 }) }
+  const body = parseObject(raw)
+  if (body === null) return { error: Response.json({ error: 'invalid_json' }, { status: 400 }) }
+  if (!body.authKey) return { error: Response.json({ error: 'auth_key_required' }, { status: 400 }) }
+  if (base64FieldInvalid(body.authKey, MAX_AUTH_KEY_CHARS)) {
+    return { error: Response.json({ error: 'invalid_auth_key' }, { status: 400 }) }
+  }
+  return { authKey: body.authKey as string }
+}
+
 async function handleCreateRoom(request: Request, env: Env): Promise<Response> {
   // 🔴 無認証・無制限で世界に開いている唯一の書き込み経路。カウンタの名前を固定にしているのは
   // クライアントを区別する手段（IP）を読まない方針のため＝これは【全体】の速度制限であって
@@ -62,18 +111,27 @@ async function handleCreateRoom(request: Request, env: Env): Promise<Response> {
   }
 
   // 生の本文での足切りを更新側だけに置くと、作成経路から巨大な本文が入る
-  const raw = await request.text()
-  if (raw.length > MAX_REQUEST_BYTES) {
+  const raw = await readBody(request, MAX_REQUEST_BYTES)
+  if (raw === null) {
     return Response.json({ error: 'blob_too_large' }, { status: 413 })
   }
-  let body: { salt?: string; authKey?: string; blob?: Blob; iterations?: number; kdfVersion?: number }
-  try {
-    body = JSON.parse(raw) as typeof body
-  } catch {
-    return Response.json({ error: 'invalid_json' }, { status: 400 })
-  }
+  const body = parseObject(raw) as {
+    salt?: string
+    authKey?: string
+    blob?: Blob
+    iterations?: number
+    kdfVersion?: number
+  } | null
+  if (body === null) return Response.json({ error: 'invalid_json' }, { status: 400 })
   if (!body.salt) return Response.json({ error: 'salt_required' }, { status: 400 })
   if (!body.authKey) return Response.json({ error: 'auth_key_required' }, { status: 400 })
+  // 🔴 salt は保存され、認証なしの /salt がそのまま返す。「空でない」だけでは足りない
+  if (base64FieldInvalid(body.salt, MAX_SALT_CHARS)) {
+    return Response.json({ error: 'invalid_salt' }, { status: 400 })
+  }
+  if (base64FieldInvalid(body.authKey, MAX_AUTH_KEY_CHARS)) {
+    return Response.json({ error: 'invalid_auth_key' }, { status: 400 })
+  }
   if (!body.blob?.ciphertext) return Response.json({ error: 'blob_required' }, { status: 400 })
   if (blobShapeInvalid(body.blob)) return Response.json({ error: 'invalid_blob' }, { status: 400 })
   if (blobTooLarge(body.blob)) return Response.json({ error: 'blob_too_large' }, { status: 413 })
@@ -121,13 +179,8 @@ async function handleSalt(env: Env, roomId: string): Promise<Response> {
 }
 
 async function handleEnterRoom(request: Request, env: Env, roomId: string): Promise<Response> {
-  let body: { authKey?: string }
-  try {
-    body = (await request.json()) as typeof body
-  } catch {
-    return Response.json({ error: 'invalid_json' }, { status: 400 })
-  }
-  if (!body.authKey) return Response.json({ error: 'auth_key_required' }, { status: 400 })
+  const body = await readAuthKey(request)
+  if ('error' in body) return body.error
 
   const now = Date.now()
   const res = await roomStub(env, roomId).fetch('https://do/enter', {
@@ -151,11 +204,12 @@ async function handleBlob(request: Request, env: Env, roomId: string): Promise<R
   }
   let body: string | undefined
   if (request.method === 'PUT') {
-    body = await request.text()
     // 生の本文での足切り。巨大な本文を JSON.parse しないための安い防御
-    if (body.length > MAX_REQUEST_BYTES) {
+    const raw = await readBody(request, MAX_REQUEST_BYTES)
+    if (raw === null) {
       return Response.json({ error: 'blob_too_large' }, { status: 413 })
     }
+    body = raw
     let parsed: Blob | undefined
     try {
       parsed = JSON.parse(body) as Blob
@@ -184,13 +238,8 @@ async function handleBlob(request: Request, env: Env, roomId: string): Promise<R
 }
 
 async function handleDeleteRoom(request: Request, env: Env, roomId: string): Promise<Response> {
-  let body: { authKey?: string }
-  try {
-    body = (await request.json()) as typeof body
-  } catch {
-    return Response.json({ error: 'invalid_json' }, { status: 400 })
-  }
-  if (!body.authKey) return Response.json({ error: 'auth_key_required' }, { status: 400 })
+  const body = await readAuthKey(request)
+  if ('error' in body) return body.error
   const res = await roomStub(env, roomId).fetch('https://do/delete', {
     method: 'POST',
     body: JSON.stringify({ authKeyHash: await hashAuthKey(body.authKey), now: Date.now() }),
@@ -241,6 +290,23 @@ async function handleWebSocket(request: Request, env: Env, roomId: string): Prom
 function noIndex(res: Response): Response {
   const out = new Response(res.body, res)
   out.headers.set('X-Robots-Tag', 'noindex, nofollow')
+  return out
+}
+
+/**
+ * API の応答を、途中のどこにも蓄えさせない。型の推測もさせない。
+ *
+ * token を返す応答（作成・入室）も、暗号文を返す応答も、断る応答（401・404・413…）も同じに扱う。
+ * 今の構成では蓄える層は無いが、それは既定の動きに乗っているだけで、明示が1つも無かった。
+ * ⚠ 付けるのは `/api/` だけ。`/r/<部屋ID>` はアプリの殻で、Cache-Control は配信側のままにする
+ * （no-store を付けると殻の再利用まで止めてしまう）。
+ * ⚠ WebSocket の upgrade（101）には触らない。蓄える対象が無い
+ */
+function noStore(res: Response, pathname: string): Response {
+  if (!pathname.startsWith('/api/') || res.status === 101) return res
+  const out = new Response(res.body, res)
+  out.headers.set('Cache-Control', 'no-store')
+  out.headers.set('X-Content-Type-Options', 'nosniff')
   return out
 }
 
@@ -318,6 +384,7 @@ export default {
       const pre = preflight(origin)
       if (pre) return pre
     }
-    return withCors(noIndex(await route(request, env)), origin)
+    const res = noStore(await route(request, env), new URL(request.url).pathname)
+    return withCors(noIndex(res), origin)
   },
 } satisfies ExportedHandler<Env>

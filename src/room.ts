@@ -6,6 +6,7 @@ import {
   ROOM_TTL_MS,
   blobShapeInvalid,
   ciphertextBytes,
+  exceedsBytes,
   type Blob,
   type RoomMeta,
 } from './types.ts'
@@ -306,14 +307,20 @@ export class TripRoom extends DurableObject {
         const att = peer.deserializeAttachment() as { clientId?: string } | null
         if (att?.clientId === exclude) continue
       }
-      peer.send(payload)
+      try {
+        peer.send(payload)
+      } catch {
+        // 閉じかけの接続。ここで止めると、保存は済んでいるのに書いた人へ 500 が返り、
+        // 残りの接続へも届かない
+      }
     }
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (this.expired(ws)) return // 期限の切れた接続からの書き込みは受けない
     if (typeof message !== 'string') return
-    if (message.length > MAX_REQUEST_BYTES) {
+    // ⚠ 文字数でなくバイト数で比べる（作成・PUT と同じ測り方。理由は types.ts の utf8Bytes）
+    if (exceedsBytes(message, MAX_REQUEST_BYTES)) {
       ws.send(JSON.stringify({ type: 'error', code: 'blob_too_large' }))
       return
     }
@@ -408,8 +415,13 @@ export class TripRoom extends DurableObject {
     // 🔴 生きている接続を残すと、そこから update が届いて部屋が復活する。
     // 「削除したのに戻る」は privacy 上いちばん悪い壊れ方なので必ず閉じる
     for (const ws of this.ctx.getWebSockets()) {
-      ws.send(JSON.stringify({ type: 'error', code: 'room_deleted' }))
-      ws.close(1000, 'room deleted')
+      try {
+        ws.send(JSON.stringify({ type: 'error', code: 'room_deleted' }))
+        ws.close(1000, 'room deleted')
+      } catch {
+        // 既に閉じていれば何もしない。⚠ ここで止めると、消し終えているのに 500 が返り、
+        // 残りの接続が閉じられない
+      }
     }
   }
 

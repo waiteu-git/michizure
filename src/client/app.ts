@@ -27,6 +27,7 @@ import { getApiBase } from './config.ts'
 import { LEGAL_LINKS, legalLinksReady } from './legal-links.ts'
 import { createErrorMessage } from './create-error-copy.ts'
 import { entryFromHash, entryForRoom, entryUrl, emptyRoomForEntry } from './entry.ts'
+import { esc, yen, bookingConflictHtml, sideCountHtml } from './html.ts'
 import { PBKDF2_ITERATIONS, deriveKeys } from '../keys.ts'
 import { KDF_VERSION } from '../types.ts'
 import {
@@ -116,9 +117,6 @@ if ('serviceWorker' in navigator && !inNativeShell) {
 }
 
 const $ = (id: string) => document.getElementById(id)!
-const esc = (s: unknown) =>
-  String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
-const yen = (n: number) => Math.round(n).toLocaleString('ja-JP')
 
 let session: Session | null = null
 let state: RoomState | null = null
@@ -517,11 +515,8 @@ async function toggleQr() {
  */
 function showBookingConflicts(s: import('./api.ts').Session, list: BookingConflict[]) {
   const nameOf = (id: string) => state?.members.find((m) => m.id === id)?.name ?? '?'
-  const show = (b: Booking | null) =>
-    b
-      ? `${esc(b.category)} ${esc(b.description)} ${yen(b.amount)}円<br>
-         <span class="muted">${esc(nameOf(b.payer))} が立替 ／ ${b.participants.length}人で割る</span>`
-      : '<span class="muted">（消された）</span>'
+  // ⚠ 文字列の組み立ては html.ts（相手の版の値を、数に見える物も含めて生のまま入れないため）
+  const show = (b: Booking | null) => bookingConflictHtml(b, b ? nameOf(b.payer) : '')
 
   $('conflict').innerHTML =
     `<div class="warn"><b>同じ記録を、両方の端末で別々に直しました。</b>
@@ -596,7 +591,7 @@ async function showConflict(s: import('./api.ts').Session) {
   if (perBooking.length) return showBookingConflicts(s, perBooking)
 
   // 丸ごと選ぶ経路（土台が無い時）だけは、相手の版を取りに行く必要がある
-  const count = (x: RoomState) => `${x.members.length}人・記録${x.bookings.length}件`
+  const count = sideCountHtml
   const sides = await conflictSides(s)
   $('conflict').innerHTML = `
     <div class="warn">

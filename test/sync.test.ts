@@ -253,6 +253,39 @@ describe('WebSocket 中継', () => {
     other.close()
   })
 
+  // サーバーが close を送った接続は、相手の close が返るまで一覧に残り、そこへ送ると例外になる。
+  // 中継がそこで止まると、保存は済んでいるのに書いた人へ失敗が返り、残りの接続へ届かない
+  it('閉じかけの接続が混じっていても、書き込みは通り、残りの接続へ届く', async () => {
+    const room = await createRoom()
+    const a = await connect(room.roomId, room.token, 'a')
+    const b = await connect(room.roomId, room.token, 'b')
+    expect((await a.next()).type).toBe('init')
+    const init = await b.next()
+    expect(init.type).toBe('init')
+
+    const blob = { ...(await seal(room.encKeyBits, { name: '閉じかけ' })), blobVersion: 1 }
+    const stub = env.TRIP_ROOM.get(env.TRIP_ROOM.idFromName(room.roomId))
+    const status = await runInDurableObject(stub, async (instance: TripRoom, state: DurableObjectState) => {
+      for (const ws of state.getWebSockets()) {
+        const att = ws.deserializeAttachment() as { clientId?: string } | null
+        if (att?.clientId === 'a') ws.close(1000, 'bye')
+      }
+      // ⚠ 同じ呼び出しの中で続けて書く。間を空けると、テストの相手は close を返してしまい、
+      // 「閉じかけ」の状態が終わる
+      expect(state.getWebSockets()).toHaveLength(2)
+      const res = await instance.fetch(
+        new Request('https://do/blob', { method: 'PUT', body: JSON.stringify({ ...blob, baseRev: init.rev }) }),
+      )
+      return res.status
+    })
+
+    expect(status).toBe(200)
+    const msg = await b.next()
+    expect(msg.type).toBe('update')
+    expect(msg.blob.ciphertext).toBe(blob.ciphertext)
+    b.close()
+  })
+
   it('トークンなしの接続を拒否する', async () => {
     const room = await createRoom()
     const res = await SELF.fetch(`https://example.com/api/rooms/${room.roomId}/ws?token=bogus`, {

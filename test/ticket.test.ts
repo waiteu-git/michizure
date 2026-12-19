@@ -164,6 +164,38 @@ describe('入口だけの券', () => {
     for (const bad of ['', 'a.b', 'x.600000.abc', '2.600000']) expect(decodeEntry(bad)).toBeNull()
   })
 
+  /**
+   * 🔴 券は URL のフラグメント＝**サーバーを通らない**。サーバーが作成の時に挟んでいる範囲を、
+   * 端末でも見る。見ないと、細工した link を開いて合言葉を入れた人の端末が、終わらない鍵の導出で
+   * 固まる（大きすぎる回数）か、弱い導出の鍵を控える（小さすぎる回数）。
+   */
+  it('反復回数がサーバーの範囲の外なら null', () => {
+    const salt = 'AAAAAAAAAAAAAAAAAAAAAA'
+    for (const iter of ['4000000000', '5000001', '99999', '1', '0', '-600000', '600000.5', '1e400', 'abc', '']) {
+      expect(decodeEntry(`2.${iter}.${salt}`), iter).toBeNull()
+    }
+  })
+
+  it('範囲の端の反復回数は通る（負の対照）', () => {
+    const salt = 'AAAAAAAAAAAAAAAAAAAAAA'
+    expect(decodeEntry(`2.100000.${salt}`)).toEqual({ ...e, iterations: 100_000 })
+    expect(decodeEntry(`2.5000000.${salt}`)).toEqual({ ...e, iterations: 5_000_000 })
+    expect(decodeEntry(`1.600000.${salt}`)).toEqual({ ...e, kdfVersion: 1 })
+  })
+
+  it('知らない kdfVersion の券は null', () => {
+    const salt = 'AAAAAAAAAAAAAAAAAAAAAA'
+    for (const v of ['0', '3', '9', '-1', '2.5', 'x', '']) {
+      expect(decodeEntry(`${v}.600000.${salt}`), v).toBeNull()
+    }
+  })
+
+  it('salt が base64 の字でない・長すぎる券は null', () => {
+    for (const salt of ['!!!', '<img>', 'あいう', 'AAAA AAAA', 'A'.repeat(65), 'A'.repeat(100_000)]) {
+      expect(decodeEntry(`2.600000.${salt}`), salt.slice(0, 12)).toBeNull()
+    }
+  })
+
   it('入った直後の土台は空の部屋', () => {
     expect(emptyRoomForEntry()).toEqual({ name: '', startDate: null, endDate: null, members: [], bookings: [] })
   })

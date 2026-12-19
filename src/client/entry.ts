@@ -1,4 +1,5 @@
 import type { RoomState } from './api.ts'
+import { MAX_SALT_CHARS, base64FieldInvalid, iterationsInvalid, kdfVersionInvalid } from '../types.ts'
 
 /**
  * 🔴 **圏外入室券の「入口」だけを扱う。ここは必ず静的 import にすること。**
@@ -29,14 +30,25 @@ export function encodeEntry(e: Entry): string {
   return [String(e.kdfVersion), String(e.iterations), toUrlSafe(e.salt)].join('.')
 }
 
+/**
+ * 🔴 **券の値は、サーバーが部屋の作成で見ているのと同じ範囲で見る。**
+ *
+ * 券は URL のフラグメントなので、サーバーを通らない＝誰でも好きな値の link を作れる。
+ * 見ないと、合言葉を入れた人の端末が終わらない鍵の導出で固まる（大きすぎる反復回数）か、
+ * 弱い導出の鍵と偽の入口を端末に控える（小さすぎる反復回数）。外れた券は無い物として扱う。
+ */
 export function decodeEntry(s: string): Entry | null {
   const parts = s.split('.')
   if (parts.length !== 3) return null
   const [v, iter, salt] = parts
+  // ⚠ 空の欄は Number('') が 0 になる。先に落とす
+  if (!v || !iter || !salt) return null
   const kdfVersion = Number(v)
   const iterations = Number(iter)
-  if (!Number.isInteger(kdfVersion) || !Number.isInteger(iterations) || !salt) return null
-  return { kdfVersion, iterations, salt: fromUrlSafe(salt) }
+  if (kdfVersionInvalid(kdfVersion) || iterationsInvalid(iterations)) return null
+  const b64 = fromUrlSafe(salt)
+  if (base64FieldInvalid(b64, MAX_SALT_CHARS)) return null
+  return { kdfVersion, iterations, salt: b64 }
 }
 
 /** ⚠ フラグメント（`#`）に置く。サーバーへ送られないため */

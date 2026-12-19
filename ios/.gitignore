@@ -11,3 +11,7 @@ capacitor-cordova-ios-plugins
 # Generated Config files
 App/App/capacitor.config.json
 App/App/config.xml
+
+# Google Services (e.g. APIs or Firebase)
+# ⚠ 公開リポジトリなので追跡しない（`git add -A` で拾わせない）
+GoogleService-Info.plist
