@@ -1,0 +1,17 @@
+# 依存の更新を週 1 回、まとめて 1 本の PR で受け取る。
+# ⚠ wrangler の版上げは deploy の動きを変えうる（wrangler.toml の注記を参照）。PR は中身を見てから入れる。
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
